@@ -1,38 +1,38 @@
 import os
 import json
+import time
 import discord
 from discord.ext import commands
 from openai import OpenAI
 from dotenv import load_dotenv
 from pathlib import Path
+from collections import defaultdict
 
 # =========================================================
-# LOAD .env FILE 
+# LOAD ENV
 # =========================================================
+
 env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path)
 
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+
 # =========================================================
-# PATHS (store memory/history in same folder)
+# PATHS
 # =========================================================
+
 BASE_PATH = os.path.dirname(os.path.abspath(__file__))
+
 MEMORY_PATH = os.path.join(BASE_PATH, "memory.json")
 HISTORY_PATH = os.path.join(BASE_PATH, "history.json")
 
 # =========================================================
-# TOKENS
+# FILE SETUP
 # =========================================================
-DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
-# =========================================================
-# OPENAI CLIENT
-# =========================================================
-client = OpenAI(api_key=OPENAI_API_KEY)
-
-# =========================================================
-# FILE INITIALIZATION
-# =========================================================
 def ensure_file(path, default):
     if not os.path.exists(path):
         with open(path, "w") as f:
@@ -53,8 +53,9 @@ memory = load_json(MEMORY_PATH)
 history = load_json(HISTORY_PATH)
 
 # =========================================================
-# DISCORD BOT SETUP
+# DISCORD SETUP
 # =========================================================
+
 intents = discord.Intents.default()
 intents.message_content = True
 
@@ -63,60 +64,154 @@ bot = commands.Bot(
     intents=intents
 )
 
+# =========================================================
+# RATE LIMIT
+# =========================================================
+
+cooldowns = defaultdict(float)
+COOLDOWN_SECONDS = 4
+
+# =========================================================
+# HISTORY LIMIT
+# =========================================================
+
+MAX_HISTORY_CHARS = 4000
+
+# =========================================================
+# SYSTEM PROMPT
+# =========================================================
+
+SYSTEM_PROMPT = """
+You are Nova, a helpful Discord AI assistant.
+
+You may store long-term memory about the user if you think it will be useful
+in future conversations.
+
+If you decide something should be remembered, append it at the end of your
+response using this format:
+
+MEMORY: {"key":"value"}
+
+Only include MEMORY if something should actually be saved.
+Do not mention MEMORY to the user.
+"""
+
+# =========================================================
+# READY
+# =========================================================
+
 @bot.event
 async def on_ready():
     print(f"[OK] Logged in as {bot.user}")
 
 # =========================================================
-# AI CHAT COMMAND
+# MAIN MESSAGE EVENT
 # =========================================================
-@bot.command()
-async def ask(ctx, *, question):
-    user_id = str(ctx.author.id)
-    user_history = history.get(user_id, "")
 
-    messages = [
-        {"role": "system", "content": "You are a helpful Discord assistant."},
-        {"role": "user", "content": user_history + "\nUser: " + question}
-    ]
+@bot.event
+async def on_message(message):
 
-    try:
-        response = client.chat.completions.create(
-            model="gpt-5-mini",
-            messages=messages
-        )
-        answer = response.choices[0].message.content.strip()
-    except Exception as e:
-        await ctx.send(f"❌ AI error: {e}")
+    if message.author.bot:
         return
 
-    history[user_id] = user_history + f"\nUser: {question}\nBot: {answer}"
-    save_json(HISTORY_PATH, history)
+    if bot.user in message.mentions:
 
-    await ctx.send(answer)
+        user_id = str(message.author.id)
 
-# =========================================================
-# MEMORY COMMANDS
-# =========================================================
-@bot.command()
-async def remember(ctx, key, *, value):
-    user_id = str(ctx.author.id)
-    memory.setdefault(user_id, {})
-    memory[user_id][key] = value
-    save_json(MEMORY_PATH, memory)
-    await ctx.send(f"🧠 Remembered `{key}` = `{value}`")
+        # cooldown
+        if time.time() - cooldowns[user_id] < COOLDOWN_SECONDS:
+            await message.channel.send("Slow down 🙂")
+            return
 
-@bot.command()
-async def recall(ctx, key):
-    user_id = str(ctx.author.id)
-    value = memory.get(user_id, {}).get(key)
+        cooldowns[user_id] = time.time()
 
-    if value is None:
-        await ctx.send("❓ I don't remember that.")
-    else:
-        await ctx.send(f"🧠 `{key}` = `{value}`")
+        question = message.content.replace(f"<@{bot.user.id}>", "").strip()
+
+        if question == "":
+            return
+
+        user_history = history.get(user_id, "")
+
+        # summarize history if too large
+        if len(user_history) > MAX_HISTORY_CHARS:
+
+            summary = client.chat.completions.create(
+                model="gpt-5-mini",
+                messages=[
+                    {"role": "system", "content": "Summarize this conversation."},
+                    {"role": "user", "content": user_history}
+                ]
+            )
+
+            user_history = summary.choices[0].message.content
+            history[user_id] = user_history
+            save_json(HISTORY_PATH, history)
+
+        user_memory = memory.get(user_id, {})
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": f"Known memory about user: {json.dumps(user_memory)}"
+            },
+            {
+                "role": "user",
+                "content": user_history + "\nUser: " + question
+            }
+        ]
+
+        try:
+
+            async with message.channel.typing():
+
+                response = client.chat.completions.create(
+                    model="gpt-5-mini",
+                    messages=messages
+                )
+
+                answer = response.choices[0].message.content.strip()
+
+        except Exception as e:
+            await message.channel.send(f"AI error: {e}")
+            return
+
+        # =====================================================
+        # MEMORY EXTRACTION
+        # =====================================================
+
+        if "MEMORY:" in answer:
+
+            text, mem = answer.split("MEMORY:", 1)
+            answer = text.strip()
+
+            try:
+                new_memory = json.loads(mem.strip())
+
+                memory.setdefault(user_id, {})
+                memory[user_id].update(new_memory)
+
+                save_json(MEMORY_PATH, memory)
+
+                print("Saved memory:", new_memory)
+
+            except:
+                pass
+
+        # =====================================================
+        # UPDATE HISTORY
+        # =====================================================
+
+        history[user_id] = user_history + f"\nUser: {question}\nBot: {answer}"
+
+        save_json(HISTORY_PATH, history)
+
+        await message.channel.send(answer)
+
+    await bot.process_commands(message)
 
 # =========================================================
 # RUN BOT
 # =========================================================
+
 bot.run(DISCORD_TOKEN)
